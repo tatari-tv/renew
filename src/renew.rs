@@ -55,17 +55,42 @@ pub fn xdg_data_dir() -> Option<PathBuf> {
 /// export `GH_TOKEN`, so without this the update check against a private repo can never
 /// succeed for them. A missing `gh`, a logged-out `gh`, or empty output all mean "no
 /// token", never an error: a public repo still works anonymously.
-fn gh_cli_token() -> Option<String> {
-    let out = std::process::Command::new("gh")
-        .args(["auth", "token"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
+fn gh_cli_token(timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    // Always ask for the github.com credential: every request renew makes goes to
+    // `api_base` (api.github.com by default), so a `GH_HOST` pointing at a GitHub
+    // Enterprise host must never cause that host's token to be sent there.
+    let mut child = std::process::Command::new("gh")
+        .args(["auth", "token", "--hostname", "github.com"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+
+    // Bound the wait: a stalled `gh` or credential store must not block the update
+    // check before its own network timeouts even apply.
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let token = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    let mut buf = String::new();
+    child.stdout.take()?.read_to_string(&mut buf).ok()?;
+    let token = buf.trim().to_string();
     (!token.is_empty()).then_some(token)
 }
 
@@ -165,7 +190,7 @@ impl Renew {
                 .ok()
                 .filter(|s| !s.is_empty())
                 .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()))
-                .or_else(gh_cli_token),
+                .or_else(|| gh_cli_token(self.network_timeout)),
             TokenSource::Explicit(t) => t.clone(),
         }
     }
